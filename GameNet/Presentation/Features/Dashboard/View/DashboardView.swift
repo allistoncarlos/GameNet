@@ -358,7 +358,10 @@ extension DashboardView {
         AnnualGameplayProgressChartView(
             series: viewModel.annualGameplayProgress,
             chartHeight: annualChartHeight,
-            defaultVisibleDomainLength: PlatformMetrics.annualChartVisibleDays(for: availableWidth)
+            defaultVisibleDomainLength: PlatformMetrics.annualChartVisibleDays(for: availableWidth),
+            loadSessionsForMonth: { year, month in
+                await viewModel.fetchGameplaySessions(year: year, month: month)
+            }
         )
     }
 }

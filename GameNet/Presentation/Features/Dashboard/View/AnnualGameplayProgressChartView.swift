@@ -19,8 +19,13 @@ struct AnnualGameplayProgressChartView: View {
     let series: [AnnualGameplayProgressSeries]
     var chartHeight: CGFloat = 340
     var defaultVisibleDomainLength: Int = AnnualGameplayProgressChartView.fallbackVisibleDomainLength
+    let loadSessionsForMonth: @MainActor (Int, Int) async -> [GameplaySession]?
     @State var scrollPosition = 1
     @State private var selectedPoint: AnnualGameplayProgressPoint?
+    @State private var selectedPointSessionLoadID = UUID()
+    @State private var loadedSessionsByMonth: [String: [GameplaySession]] = [:]
+    @State private var loadingSessionsForPointID: String?
+    @State private var failedSessionsForPointID: String?
     @State private var chartProxy: ChartProxy?
     @State private var visibleDomainLength = AnnualGameplayProgressChartView.fallbackVisibleDomainLength
     @State private var visibleDomainLengthAtGestureStart: Int?
@@ -51,9 +56,25 @@ struct AnnualGameplayProgressChartView: View {
                 }
                 .frame(height: chartHeight)
 
-                Text("Toque em um ano na legenda para ocultar/mostrar")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Toque em um ano na legenda para ocultar/mostrar")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 4)
+
+                    if !hiddenYears.isEmpty {
+                        Button("Mostrar todos") {
+                            hiddenYears.removeAll()
+                            persistence.persist(
+                                hiddenYears,
+                                key: .annualChartHiddenYears,
+                                storageType: .userDefaults
+                            )
+                        }
+                        .font(.caption2)
+                    }
+                }
 
                 legend
             }
@@ -62,6 +83,9 @@ struct AnnualGameplayProgressChartView: View {
         .dashboardOuterPadding()
         .onAppear {
             restorePersistedPreferences()
+        }
+        .task(id: selectedPointSessionLoadID) {
+            await loadSelectedPointSessions()
         }
     }
 
@@ -118,7 +142,7 @@ struct AnnualGameplayProgressChartView: View {
             scrollableGameplayChart(in: geometryProxy)
             #endif
         } else {
-            staticGameplayChart
+            staticGameplayChart(in: geometryProxy)
         }
     }
 
@@ -162,11 +186,26 @@ struct AnnualGameplayProgressChartView: View {
     }
 
     private func scaledChart(domain: ClosedRange<Double>) -> some View {
-        chartMarks.chartYScale(domain: domain)
+        chartMarks
+            .chartYScale(domain: domain)
+            .chartBackground { proxy in
+                Color.clear
+                    .allowsHitTesting(false)
+                    .onAppear { chartProxy = proxy }
+                    .onChangeCompat(of: scrollPosition) { _ in chartProxy = proxy }
+                    .onChangeCompat(of: visibleDomainLength) { _ in chartProxy = proxy }
+                    .onChangeCompat(of: seriesSignature) { _ in chartProxy = proxy }
+            }
     }
 
-    private var staticGameplayChart: some View {
+    private func staticGameplayChart(in geometryProxy: GeometryProxy) -> some View {
         scaledChart(domain: paddedDomain(for: visiblePoints))
+            .simultaneousGesture(
+                SpatialTapGesture()
+                    .onEnded { value in
+                        selectPoint(at: value.location, geometryProxy: geometryProxy)
+                    }
+            )
             .overlay(alignment: .topLeading) {
                 selectedPointHint
             }
@@ -188,6 +227,12 @@ struct AnnualGameplayProgressChartView: View {
                 scaledChart(domain: paddedDomain(for: visiblePoints))
                     .frame(width: chartWidth, height: max(geometryProxy.size.height, 1))
                     .id(Self.macChartScrollId)
+                    .simultaneousGesture(
+                        SpatialTapGesture()
+                            .onEnded { value in
+                                selectPoint(at: value.location, geometryProxy: geometryProxy)
+                            }
+                    )
             }
             .hideScrollIndicatorsAlways()
             .onAppear {
@@ -213,13 +258,6 @@ struct AnnualGameplayProgressChartView: View {
             .chartXVisibleDomain(length: visibleDomainLength)
             .chartScrollPosition(x: $scrollPosition)
             .scrollIndicators(.never)
-            .chartBackground { proxy in
-                Color.clear
-                    .allowsHitTesting(false)
-                    .onAppear { chartProxy = proxy }
-                    .onChangeCompat(of: scrollPosition) { _ in chartProxy = proxy }
-                    .onChangeCompat(of: visibleDomainLength) { _ in chartProxy = proxy }
-            }
 #if os(iOS)
             .simultaneousGesture(
                 MagnifyGesture()
@@ -284,7 +322,10 @@ struct AnnualGameplayProgressChartView: View {
             AnnualGameplayChartHintView(
                 title: "Dia \(selectedPoint.dayLabel) - \(selectedPoint.yearLabel)",
                 value: selectedPoint.value,
-                sessions: selectedPoint.sessions
+                sessions: sessions(for: selectedPoint),
+                isLoadingSessions: loadingSessionsForPointID == selectedPoint.id,
+                didFailToLoadSessions: failedSessionsForPointID == selectedPoint.id,
+                onRetry: { selectedPointSessionLoadID = UUID() }
             )
             .padding(8)
         }
@@ -388,7 +429,6 @@ struct AnnualGameplayProgressChartView: View {
         return date.toFormattedString(dateFormat: "dd/MM")
     }
 
-    @available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)
     private func selectPoint(at location: CGPoint, geometryProxy: GeometryProxy) {
         guard let proxy = chartProxy else {
             selectedPoint = nil
@@ -402,20 +442,63 @@ struct AnnualGameplayProgressChartView: View {
             return
         }
 
-        let xPosition = location.x - plotFrame.origin.x
-        let yPosition = location.y - plotFrame.origin.y
+        let nearestPoint = visiblePoints.compactMap { point -> (AnnualGameplayProgressPoint, CGFloat)? in
+            guard let x = proxy.position(forX: point.day),
+                  let y = proxy.position(forY: point.value) else {
+                return nil
+            }
 
-        guard let day: Int = proxy.value(atX: xPosition),
-              let yValue: Double = proxy.value(atY: yPosition) else {
+            let pointLocation = CGPoint(x: plotFrame.minX + x, y: plotFrame.minY + y)
+            let distance = hypot(pointLocation.x - location.x, pointLocation.y - location.y)
+            return (point, distance)
+        }
+        .min(by: { $0.1 < $1.1 })
+
+        guard let nearestPoint, nearestPoint.1 <= 36 else {
             selectedPoint = nil
             return
         }
 
-        let candidates = visiblePoints.filter { $0.day == day }
+        if selectedPoint?.id != nearestPoint.0.id {
+            selectedPoint = nearestPoint.0
+            selectedPointSessionLoadID = UUID()
+        }
+    }
 
-        selectedPoint = candidates.min(by: {
-            abs($0.value - yValue) < abs($1.value - yValue)
-        })
+    private func loadSelectedPointSessions() async {
+        guard let point = selectedPoint else { return }
+
+        let components = Calendar.current.dateComponents([.year, .month], from: point.date)
+        guard let year = components.year, let month = components.month else { return }
+
+        let monthKey = "\(year)-\(month)"
+        guard loadedSessionsByMonth[monthKey] == nil else { return }
+
+        loadingSessionsForPointID = point.id
+        failedSessionsForPointID = nil
+        defer {
+            if loadingSessionsForPointID == point.id {
+                loadingSessionsForPointID = nil
+            }
+        }
+
+        guard let sessions = await loadSessionsForMonth(year, month), !Task.isCancelled else {
+            if !Task.isCancelled {
+                failedSessionsForPointID = point.id
+            }
+            return
+        }
+
+        loadedSessionsByMonth[monthKey] = sessions
+    }
+
+    private func sessions(for point: AnnualGameplayProgressPoint) -> [GameplaySession]? {
+        let components = Calendar.current.dateComponents([.year, .month], from: point.date)
+        guard let year = components.year, let month = components.month else { return nil }
+
+        return loadedSessionsByMonth["\(year)-\(month)"]?.filter {
+            Calendar.current.isDate($0.start, inSameDayAs: point.date)
+        }
     }
 
     private var maxVisibleDay: Int {
@@ -554,7 +637,10 @@ struct AnnualGameplayProgressChartView: View {
 struct AnnualGameplayChartHintView: View {
     let title: String
     let value: Double
-    let sessions: [GameplaySession]
+    let sessions: [GameplaySession]?
+    let isLoadingSessions: Bool
+    let didFailToLoadSessions: Bool
+    let onRetry: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -566,26 +652,52 @@ struct AnnualGameplayChartHintView: View {
                 .font(.caption)
                 .foregroundColor(.main)
 
-            ForEach(uniqueSessions, id: \.userGameId) { session in
+            if isLoadingSessions {
                 HStack(spacing: 6) {
-                    CachedAsyncImage(url: URL(string: session.gameCover)) { image in
-                        image.resizable().aspectRatio(contentMode: .fill)
-                    } placeholder: {
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(.secondary.opacity(0.2))
-                            .overlay {
-                                Image(systemName: "gamecontroller.fill")
-                                    .font(.system(size: 8))
-                                    .foregroundStyle(.secondary)
-                            }
-                    }
-                    .frame(width: 20, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 3))
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(.secondary.opacity(0.15))
+                        .overlay { ProgressView().controlSize(.mini) }
+                        .frame(width: 20, height: 28)
 
-                    Text(session.gameName)
+                    Text("Carregando jogos…")
                         .font(.caption2)
-                        .lineLimit(1)
+                        .foregroundStyle(.secondary)
                 }
+            } else if let sessions, !uniqueSessions(from: sessions).isEmpty {
+                ForEach(uniqueSessions(from: sessions), id: \.userGameId) { session in
+                    HStack(spacing: 6) {
+                        CachedAsyncImage(url: URL(string: session.gameCover)) { phase in
+                            switch phase {
+                            case let .success(image):
+                                image.resizable().aspectRatio(contentMode: .fill)
+                            case .empty:
+                                ProgressView().controlSize(.mini)
+                            case .failure:
+                                Image(systemName: "gamecontroller.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                            @unknown default:
+                                EmptyView()
+                            }
+                        }
+                        .frame(width: 20, height: 28)
+                        .background(.secondary.opacity(0.15))
+                        .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                        Text(session.gameName)
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                }
+            } else if didFailToLoadSessions {
+                Button("Não foi possível carregar. Tentar novamente") {
+                    onRetry()
+                }
+                .font(.caption2)
+            } else if sessions != nil {
+                Text("Nenhum jogo registrado neste dia")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(8)
@@ -596,7 +708,7 @@ struct AnnualGameplayChartHintView: View {
         .shadow(radius: 4)
     }
 
-    private var uniqueSessions: [GameplaySession] {
+    private func uniqueSessions(from sessions: [GameplaySession]) -> [GameplaySession] {
         var seen = Set<String>()
         return sessions.filter { session in
             let key = session.userGameId.isEmpty ? (session.id ?? session.gameName) : session.userGameId

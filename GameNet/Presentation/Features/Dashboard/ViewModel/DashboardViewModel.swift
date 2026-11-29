@@ -28,7 +28,6 @@ struct AnnualGameplayProgressPoint: Identifiable {
     let date: Date
     let referenceDate: Date
     let cumulativeMinutes: Double
-    let sessions: [GameplaySession]
 
     var id: String {
         "\(year)-\(day)"
@@ -54,8 +53,13 @@ class DashboardViewModel: ObservableObject {
                 case let .success(dashboard):
                     self?.dashboard = dashboard
                     self?.gameplaySessions = [:]
+                    self?.gameplaySessionsByMonth = [:]
                     self?.annualGameplayProgress = []
                     self?.nowPlayingHighlight = nil
+                    self?.annualGameplayLoadTask?.cancel()
+                    self?.annualGameplayLoadTask = Task { @MainActor [weak self] in
+                        await self?.fetchGameplaySessionsByYear()
+                    }
 
                     if let playingGames = dashboard.playingGames {
                         WidgetSharedStore.savePlayingGames(from: playingGames)
@@ -65,12 +69,6 @@ class DashboardViewModel: ObservableObject {
                         }
 #endif
                     }
-                case let .successGameplay(year, gameplaySessions):
-                    self?.gameplaySessions?[year] = gameplaySessions
-                    self?.annualGameplayProgress = Self.makeAnnualGameplayProgress(
-                        gameplaySessionsByYear: self?.gameplaySessions ?? [:]
-                    )
-                    self?.updateNowPlayingHighlight()
                 default:
                     break
                 }
@@ -97,36 +95,48 @@ class DashboardViewModel: ObservableObject {
 
         if let result {
             state = .success(result)
-            await fetchGameplaySessionsByYear()
         } else {
             state = .error("Erro no carregamento de dados do servidor")
         }
     }
 
     func fetchGameplaySessionsByYear() async {
-        state = .loading
-
         let initialYear = 2020
         let lastYear = Calendar.current.component(.year, from: Date.timeZoneDate())
 
-        await withTaskGroup(of: GameplaySessions?.self) { group in
+        await withTaskGroup(of: (Int, GameplaySessions?).self) { group in
             for year in initialYear ... lastYear {
                 group.addTask {
-                    await self.gameplaySessionRepository.fetchGameplaySessionsByYear(year: year, month: nil)
+                    (
+                        year,
+                        await self.gameplaySessionRepository.fetchGameplaySessionsByYear(year: year, month: nil)
+                    )
                 }
             }
 
-            for await result in group {
-                if let firstDate = result?.sessions[0]?.start {
-                    let year = Calendar.current.component(.year, from: firstDate)
-                    if let result {
-                        state = .successGameplay(year, result)
-                    } else {
-                        state = .error("Erro no carregamento de dados do servidor")
-                    }
-                }
+            for await (year, result) in group {
+                guard let result else { continue }
+
+                gameplaySessions?[year] = result
+                annualGameplayProgress = Self.makeAnnualGameplayProgress(
+                    gameplaySessionsByYear: gameplaySessions ?? [:]
+                )
+                updateNowPlayingHighlight()
             }
         }
+    }
+
+    func fetchGameplaySessions(year: Int, month: Int) async -> [GameplaySession]? {
+        let cacheKey = "\(year)-\(month)"
+        if let cached = gameplaySessionsByMonth[cacheKey] {
+            return cached
+        }
+
+        guard let response = await gameplaySessionRepository.fetchGameplaySessionsByYear(year: year, month: month) else { return nil }
+
+        let sessions = response.sessions.compactMap { $0 }
+        gameplaySessionsByMonth[cacheKey] = sessions
+        return sessions
     }
 
     // MARK: Private
@@ -145,6 +155,8 @@ class DashboardViewModel: ObservableObject {
     @Injected(\.dashboardRepository) private var repository
     @Injected(\.gameplaySessionRepository) private var gameplaySessionRepository
     private var cancellable = Set<AnyCancellable>()
+    private var annualGameplayLoadTask: Task<Void, Never>?
+    private var gameplaySessionsByMonth: [String: [GameplaySession]] = [:]
 }
 
 extension DashboardViewModel {
@@ -194,8 +206,7 @@ extension DashboardViewModel {
                             day: day,
                             date: currentPointDate,
                             referenceDate: referenceDate,
-                            cumulativeMinutes: cumulativeMinutes,
-                            sessions: sessions.filter { $0.start.dateOnly() == currentPointDate }
+                            cumulativeMinutes: cumulativeMinutes
                         )
                     )
                 }
