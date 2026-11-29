@@ -328,6 +328,9 @@ struct AnnualGameplayProgressChartView: View {
                 onRetry: { selectedPointSessionLoadID = UUID() }
             )
             .padding(8)
+            // O hint flutua sobre o gráfico. Deixe os toques chegarem aos pontos;
+            // só mantenha hit-testing quando o botão de retry estiver visível.
+            .allowsHitTesting(failedSessionsForPointID == selectedPoint.id)
         }
     }
 
@@ -454,7 +457,7 @@ struct AnnualGameplayProgressChartView: View {
         }
         .min(by: { $0.1 < $1.1 })
 
-        guard let nearestPoint, nearestPoint.1 <= 36 else {
+        guard let nearestPoint, nearestPoint.1 <= 48 else {
             selectedPoint = nil
             return
         }
