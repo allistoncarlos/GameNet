@@ -6,6 +6,7 @@
 //
 
 import Charts
+import CachedAsyncImage
 import Factory
 import SwiftUI
 
@@ -282,7 +283,8 @@ struct AnnualGameplayProgressChartView: View {
         if let selectedPoint {
             AnnualGameplayChartHintView(
                 title: "Dia \(selectedPoint.dayLabel) - \(selectedPoint.yearLabel)",
-                value: selectedPoint.value
+                value: selectedPoint.value,
+                sessions: selectedPoint.sessions
             )
             .padding(8)
         }
@@ -552,6 +554,7 @@ struct AnnualGameplayProgressChartView: View {
 struct AnnualGameplayChartHintView: View {
     let title: String
     let value: Double
+    let sessions: [GameplaySession]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -559,9 +562,31 @@ struct AnnualGameplayChartHintView: View {
                 .font(.caption)
                 .foregroundColor(.primary)
 
-            Text("Minutos: \(formattedMinutes(value)) min")
+            Text("Tempo: \(formattedDuration(value))")
                 .font(.caption)
                 .foregroundColor(.main)
+
+            ForEach(uniqueSessions, id: \.userGameId) { session in
+                HStack(spacing: 6) {
+                    CachedAsyncImage(url: URL(string: session.gameCover)) { image in
+                        image.resizable().aspectRatio(contentMode: .fill)
+                    } placeholder: {
+                        RoundedRectangle(cornerRadius: 3)
+                            .fill(.secondary.opacity(0.2))
+                            .overlay {
+                                Image(systemName: "gamecontroller.fill")
+                                    .font(.system(size: 8))
+                                    .foregroundStyle(.secondary)
+                            }
+                    }
+                    .frame(width: 20, height: 28)
+                    .clipShape(RoundedRectangle(cornerRadius: 3))
+
+                    Text(session.gameName)
+                        .font(.caption2)
+                        .lineLimit(1)
+                }
+            }
         }
         .padding(8)
 #if os(iOS)
@@ -571,11 +596,18 @@ struct AnnualGameplayChartHintView: View {
         .shadow(radius: 4)
     }
 
-    private func formattedMinutes(_ value: Double) -> String {
-        if value.rounded() == value {
-            return String(format: "%.0f", value)
+    private var uniqueSessions: [GameplaySession] {
+        var seen = Set<String>()
+        return sessions.filter { session in
+            let key = session.userGameId.isEmpty ? (session.id ?? session.gameName) : session.userGameId
+            return seen.insert(key).inserted
         }
+    }
 
-        return String(format: "%.1f", value)
+    private func formattedDuration(_ value: Double) -> String {
+        let totalMinutes = Int(value.rounded())
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        return hours > 0 ? "\(hours)h\(minutes)m" : "\(minutes)m"
     }
 }

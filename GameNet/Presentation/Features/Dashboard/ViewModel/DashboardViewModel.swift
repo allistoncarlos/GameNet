@@ -28,6 +28,7 @@ struct AnnualGameplayProgressPoint: Identifiable {
     let date: Date
     let referenceDate: Date
     let cumulativeMinutes: Double
+    let sessions: [GameplaySession]
 
     var id: String {
         "\(year)-\(day)"
@@ -193,7 +194,8 @@ extension DashboardViewModel {
                             day: day,
                             date: currentPointDate,
                             referenceDate: referenceDate,
-                            cumulativeMinutes: cumulativeMinutes
+                            cumulativeMinutes: cumulativeMinutes,
+                            sessions: sessions.filter { $0.start.dateOnly() == currentPointDate }
                         )
                     )
                 }
